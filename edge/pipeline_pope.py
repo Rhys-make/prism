@@ -32,6 +32,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--clip_model_path", type=str, required=True, help="Local CLIP-ViT-L/14-336 path.")
     parser.add_argument("--output_dir", type=str, required=True, help="Directory to save compressed shards.")
     parser.add_argument("--retain_ratios", type=float, nargs="+", default=DEFAULT_RETAIN_RATIOS)
+    parser.add_argument("--all_ratios", action="store_true", help="Generate every sample at every retention ratio (paired evaluation only).")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--max_samples", type=int, default=-1)
@@ -379,9 +380,16 @@ def main():
     retain_ratios = args.retain_ratios
     if len(retain_ratios) != 4:
         raise ValueError("For now this script expects exactly 4 retain ratios, e.g. 0.2 0.4 0.6 0.8.")
+    if args.all_ratios and (len(set(retain_ratios)) != 4 or any(not 0 < r <= 1 for r in retain_ratios)):
+        raise ValueError("Paired evaluation requires four distinct retention ratios in (0, 1].")
 
     samples = [normalize_pope_sample(s) for s in samples]
     assignments = make_fixed_assignment(samples, retain_ratios, args.seed)
+    jobs = (
+        ((idx, sample, ratio) for idx, sample in enumerate(samples) for ratio in retain_ratios)
+        if args.all_ratios else
+        ((idx, sample, ratio) for idx, (sample, ratio) in enumerate(zip(samples, assignments)))
+    )
     model, image_processor, dtype = build_model(args.clip_model_path, device, trace_source=not args.no_source)
     allocator = CNA_Allocator(num_layers=args.num_layers, total_tokens=args.total_tokens, max_drop=args.max_drop)
 
@@ -410,6 +418,15 @@ def main():
         "output_format": args.output_format,
         "source_tracing": not args.no_source,
     }
+    if args.all_ratios:
+        meta["assignment_mode"] = "all_ratios"
+        for path in manifest_paths.values():
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    existing = json.loads(next(line for line in f if line.strip()))["meta"]
+                expected = {**meta, "retain_ratio": existing.get("retain_ratio")}
+                if existing != expected:
+                    raise ValueError(f"Refusing to mix incompatible data in {path}; use a new output directory.")
     for ratio, path in manifest_paths.items():
         if not os.path.exists(path):
             append_jsonl(path, {"meta": {**meta, "retain_ratio": ratio}})
@@ -428,7 +445,7 @@ def main():
     skipped_no_image = 0
     resumed = 0
 
-    for idx, (sample, retain_ratio) in enumerate(zip(samples, assignments)):
+    for idx, sample, retain_ratio in jobs:
         image_path = resolve_image_path(args.image_folder, sample)
         if image_path is None:
             print(f"[Skip] No image field for sample_id={idx}")

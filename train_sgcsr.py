@@ -724,6 +724,38 @@ def build_stratified_train_val_test_split(
             f"got {val_ratio + final_test_ratio}"
         )
 
+    # New prepared manifests carry a globally assigned, image-disjoint split.
+    # Never randomly split their compression variants a second time.
+    indices = {name: [] for name in ("train", "val", "test")}
+    owners = {}
+    summary = {}
+    seen_fixed = seen_legacy = False
+    for i in range(len(dataset)):
+        row = dataset._item_payload(dataset.items[i])
+        is_fixed = "split" in row or "image_uid" in row
+        seen_fixed |= is_fixed
+        seen_legacy |= not is_fixed
+        if seen_fixed and seen_legacy:
+            raise ValueError("Cannot mix preassigned and legacy records in one dataset")
+        if is_fixed:
+            split, uid = row.get("split"), row.get("image_uid")
+            if split not in indices or not isinstance(uid, str) or not uid:
+                raise ValueError("Prepared records require split and image_uid")
+            if uid in owners and owners[uid] != split:
+                raise ValueError(f"Image crosses preassigned splits: {uid}")
+            owners[uid] = split
+            indices[split].append(i)
+            ratio = f"{dataset.get_retain_ratio(i):.2f}"
+            counts = summary.setdefault(ratio, {"total": 0, "train": 0, "val": 0, "test": 0})
+            counts["total"] += 1
+            counts[split] += 1
+    if seen_fixed:
+        if not indices["train"]:
+            raise ValueError("Prepared training dataset has no train records")
+        print("[INFO] Using preassigned image-level splits; random split ratios are ignored.")
+        return (Subset(dataset, indices["train"]),
+                Subset(dataset, indices["val"]) if indices["val"] else None,
+                Subset(dataset, indices["test"]) if indices["test"] else None, summary)
     groups: Dict[str, Dict[int, List[int]]] = {}
     for idx in range(len(dataset)):
         ratio_key = f"{dataset.get_retain_ratio(idx):.2f}"
@@ -1090,7 +1122,9 @@ def save_split_indices(
         "max_text_length": int(args.max_text_length),
         "val_ratio": float(val_ratio),
         "final_test_ratio": float(final_test_ratio),
-        "split_mode": "stratified_by_retain_ratio_train_val_test",
+        "split_mode": ("preassigned_image_uid" if train_ds.indices and
+                       "image_uid" in train_ds.dataset._item_payload(train_ds.dataset.items[train_ds.indices[0]])
+                       else "stratified_by_retain_ratio_train_val_test"),
         "split_summary": split_summary,
         "train": subset_indices(train_ds),
         "val": subset_indices(val_ds),
@@ -1259,7 +1293,9 @@ def main() -> int:
                 "test_samples": test_len,
                 "effective_val_ratio": val_ratio,
                 "effective_final_test_ratio": final_test_ratio,
-                "split_mode": "stratified_by_retain_ratio_train_val_test",
+                "split_mode": ("preassigned_image_uid" if
+                               "image_uid" in dataset._item_payload(dataset.items[train_ds.indices[0]])
+                               else "stratified_by_retain_ratio_train_val_test"),
                 "split_summary": split_summary,
                 "hidden_size": hidden_size,
                 "grid_size": list(reconstructor.grid_size),
@@ -1286,7 +1322,7 @@ def main() -> int:
     legacy_eval_log_path = os.path.join(args.output_dir, "eval_log.jsonl")
     test_log_path = os.path.join(args.output_dir, "test_log.jsonl")
     print(f"[SGCSR] train={train_len} val={val_len} test={test_len} grid={reconstructor.grid_size} device={device}")
-    print(f"[SGCSR] stratified split: {json.dumps(split_summary, ensure_ascii=False)}")
+    print(f"[SGCSR] split summary: {json.dumps(split_summary, ensure_ascii=False)}")
     print(f"[SGCSR] loss = {args.task_weight}*L_task + {args.rec_weight}*L_rec + {args.logit_weight}*L_logit")
 
     global_step = 0

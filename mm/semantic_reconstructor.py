@@ -461,4 +461,4 @@ def compact_feature_distillation_loss(
 
     student_tokens_norm = F.normalize(student_tokens.float(), dim=-1)
     teacher_tokens_norm = F.normalize(teacher_compact_tokens.float(), dim=-1)
-    return F.mse_loss(student_tokens_norm, teacher_tokens_norm)
+    return (student_tokens_norm - teacher_tokens_norm).pow(2).sum(dim=-1).mean()
